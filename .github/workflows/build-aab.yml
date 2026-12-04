@@ -1,0 +1,121 @@
+# Fermata Auto AAB 빌드 (Play Console 업로드용)
+# - Actions 탭에서 "Build AAB" → "Run workflow" 버튼으로만 실행됩니다.
+# - 필요한 Secrets: CI_KEYSTORE(키 파일 base64), CI_ALIAS, CI_KEY_PWD, CI_KEYSTORE_PWD
+# - 필요한 Variables: APP_ID_SFX (예: .jeenwoo → 패키지 이름 me.aap.fermata.auto.jeenwoo)
+# - 원본의 build-apk.yml은 건드리지 않으므로 Sync fork 때 충돌이 나지 않습니다.
+
+name: Build AAB
+
+on:
+  workflow_dispatch:
+
+env:
+  JAVA_VERSION: '17'
+  JAVA_DISTRIBUTION: 'temurin'
+
+jobs:
+  build:
+    name: Build signed Fermata Auto AAB
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Check required settings
+        env:
+          HAS_KEYSTORE: ${{ secrets.CI_KEYSTORE != '' }}
+          HAS_ALIAS: ${{ secrets.CI_ALIAS != '' }}
+          HAS_KEY_PWD: ${{ secrets.CI_KEY_PWD != '' }}
+          HAS_STORE_PWD: ${{ secrets.CI_KEYSTORE_PWD != '' }}
+          APP_ID_SFX: ${{ vars.APP_ID_SFX }}
+        run: |
+          # 키가 없으면 원본 설정이 임시 키(fermata)를 자동으로 만들어 서명해 버립니다.
+          # 그런 AAB는 Play Console에서 거부되므로 여기서 미리 멈춥니다.
+          ok=true
+          [ "$HAS_KEYSTORE" = "true" ]  || { echo "::error::Secret CI_KEYSTORE 가 없습니다"; ok=false; }
+          [ "$HAS_ALIAS" = "true" ]     || { echo "::error::Secret CI_ALIAS 가 없습니다"; ok=false; }
+          [ "$HAS_KEY_PWD" = "true" ]   || { echo "::error::Secret CI_KEY_PWD 가 없습니다"; ok=false; }
+          [ "$HAS_STORE_PWD" = "true" ] || { echo "::error::Secret CI_KEYSTORE_PWD 가 없습니다"; ok=false; }
+          [ -n "$APP_ID_SFX" ]          || { echo "::error::Variable APP_ID_SFX 가 없습니다 (예: .jeenwoo)"; ok=false; }
+          [[ -z "$APP_ID_SFX" || "$APP_ID_SFX" == .* ]] || { echo "::error::APP_ID_SFX 는 점(.)으로 시작해야 합니다"; ok=false; }
+          $ok
+
+      - name: Read versions
+        run: |
+          ver_file=gradle/libs.versions.toml
+          version() { grep -Po "(?<=$1).+" $ver_file | sed -e 's/[= "]//g'; }
+          echo "APP_VERSION=$(version appVersionName)" >> $GITHUB_ENV
+          echo "APP_VERSION_CODE=$(version appVersionCode)" >> $GITHUB_ENV
+          echo "ANDROID_NDK_VERSION=$(version ndkVersion)" >> $GITHUB_ENV
+
+      - name: Set up JDK ${{ env.JAVA_VERSION }}
+        uses: actions/setup-java@v4
+        with:
+          java-version: ${{ env.JAVA_VERSION }}
+          distribution: ${{ env.JAVA_DISTRIBUTION }}
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools'
+
+      - name: Cache Android NDK
+        uses: actions/cache@v4
+        with:
+          path: /usr/local/lib/android/sdk/ndk/${{ env.ANDROID_NDK_VERSION }}
+          key: ${{ runner.os }}-android-ndk-${{ env.ANDROID_NDK_VERSION }}
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Create keystore and local.properties
+        env:
+          CI_KEYSTORE: ${{ secrets.CI_KEYSTORE }}
+          CI_ALIAS: ${{ secrets.CI_ALIAS }}
+          CI_KEY_PWD: ${{ secrets.CI_KEY_PWD }}
+          CI_KEYSTORE_PWD: ${{ secrets.CI_KEYSTORE_PWD }}
+        run: |
+          echo "$CI_KEYSTORE" | base64 -d > "$RUNNER_TEMP/keystore.jks"
+          cat > local.properties <<EOF
+          storeFile=$RUNNER_TEMP/keystore.jks
+          keyAlias=$CI_ALIAS
+          keyPassword=$CI_KEY_PWD
+          storePassword=$CI_KEYSTORE_PWD
+          EOF
+
+      - name: Show upload key fingerprint
+        env:
+          CI_ALIAS: ${{ secrets.CI_ALIAS }}
+          CI_KEYSTORE_PWD: ${{ secrets.CI_KEYSTORE_PWD }}
+        run: |
+          # Play Console > 앱 무결성 > 업로드 키 인증서의 SHA-256 과 같아야 합니다.
+          keytool -list -v -keystore "$RUNNER_TEMP/keystore.jks" \
+            -alias "$CI_ALIAS" -storepass "$CI_KEYSTORE_PWD" | grep -E "SHA256|SHA-256"
+
+      - name: Build AAB
+        env:
+          NO_GS: true
+          APP_ID_SFX: ${{ vars.APP_ID_SFX }}
+        run: |
+          chmod +x gradlew
+          echo "Version: $APP_VERSION ($APP_VERSION_CODE)"
+          echo "Package: me.aap.fermata.auto$APP_ID_SFX"
+          ./gradlew fermata:bundleAutoRelease --build-cache "-PAPP_ID_SFX=$APP_ID_SFX"
+          mkdir -p dist
+          find fermata/build/outputs/bundle/autoRelease -name '*.aab' -exec cp {} dist/ \;
+          ls -l dist
+
+      - name: Remove keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/keystore.jks" local.properties
+
+      - name: Upload AAB
+        uses: actions/upload-artifact@v4
+        with:
+          name: fermata-auto-${{ env.APP_VERSION }}-${{ env.APP_VERSION_CODE }}-aab
+          path: dist/*.aab
+          retention-days: 30
+          if-no-files-found: error
