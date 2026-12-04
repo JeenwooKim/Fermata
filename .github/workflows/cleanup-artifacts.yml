@@ -1,0 +1,45 @@
+# 빌드 결과물(Artifacts) 자동 삭제
+# - 15분마다 실행되어, 만든 지 60분이 지난 결과물을 모두 삭제합니다.
+# - GitHub 예약 실행은 늦어질 수 있어 실제 삭제는 1시간~1시간 반 사이에 일어납니다.
+# - 예비책: build-aab.yml 의 retention-days: 1 (이 작업이 멈춰도 하루 뒤 삭제)
+# - 공개 저장소에 60일간 활동이 없으면 GitHub가 예약 실행을 자동으로 끕니다.
+#   그때는 Actions 탭에서 이 작업을 다시 켜 주세요.
+
+name: Cleanup old artifacts
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+permissions:
+  actions: write
+
+concurrency:
+  group: cleanup-artifacts
+  cancel-in-progress: false
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Delete artifacts older than 60 minutes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          MAX_AGE_MIN: 60
+        run: |
+          cutoff=$(date -u -d "$MAX_AGE_MIN minutes ago" +%s)
+          deleted=0
+          gh api --paginate "repos/$REPO/actions/artifacts?per_page=100" \
+            --jq '.artifacts[] | select(.expired == false) | "\(.id) \(.created_at) \(.name)"' > list.txt
+          echo "남아 있는 결과물: $(wc -l < list.txt)개"
+          while read -r id created name; do
+            [ -z "$id" ] && continue
+            if [ "$(date -u -d "$created" +%s)" -lt "$cutoff" ]; then
+              echo "삭제: $name (생성 $created)"
+              gh api -X DELETE "repos/$REPO/actions/artifacts/$id"
+              deleted=$((deleted + 1))
+            fi
+          done < list.txt
+          echo "삭제한 결과물: ${deleted}개"
