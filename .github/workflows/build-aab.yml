@@ -198,7 +198,18 @@ jobs:
             fi
           done
           bt dump manifest --bundle "$aab" --module base > "$RUNNER_TEMP/base_manifest.xml"
-          providers=$(python3 -c "import re,sys; t=open(sys.argv[1],encoding='utf-8').read(); [print(n) for n in re.findall(r'<provider\b[^>]*?android:name=\"([^\"]+)\"', t, re.S)]" "$RUNNER_TEMP/base_manifest.xml")
+          # <application> 안의 provider 만 확인 (<queries> 안의 provider 는 다른 앱 조회 선언이라 제외)
+          providers=$(python3 - "$RUNNER_TEMP/base_manifest.xml" <<'PY'
+          import sys, xml.etree.ElementTree as ET
+          A = '{http://schemas.android.com/apk/res/android}'
+          root = ET.parse(sys.argv[1]).getroot()
+          pkg = root.get('package', '')
+          for p in root.findall('./application/provider'):
+              n = p.get(A + 'name') or ''
+              if n.startswith('.'): n = pkg + n
+              if n: print(n)
+          PY
+          )
           [ -n "$providers" ] || { echo "::error::base 매니페스트에서 provider 를 하나도 못 찾았습니다 (점검 방식 확인 필요)"; ok=false; }
           echo "시작 부품(provider) 목록:"; echo "$providers"
           while read -r p; do
