@@ -95,6 +95,21 @@ jobs:
           keytool -list -v -keystore "$RUNNER_TEMP/keystore.jks" \
             -alias "$CI_ALIAS" -storepass "$CI_KEYSTORE_PWD" | grep -E "SHA256|SHA-256"
 
+      - name: Patch manifest for Play (Android Auto only)
+        run: |
+          # Play는 'android.hardware.type.automotive'(자동차 내장형 전용)와
+          # 'com.google.android.gms.car.application'(Android Auto)을 함께 선언하면 거부합니다.
+          # 휴대폰 + Android Auto 용도이므로 자동차 내장형 선언만 빌드 직전에 지웁니다.
+          # (원본 소스는 건드리지 않아 Sync fork 때 충돌이 나지 않습니다.)
+          f=fermata/src/auto/AndroidManifest.xml
+          perl -0pi -e 's{\s*<uses-feature\s+android:name="android\.hardware\.type\.automotive"[^>]*/>}{}g' "$f"
+          if grep -rq "hardware.type.automotive" fermata/src; then
+            echo "::error::automotive 선언이 아직 남아 있습니다. 원본 구조가 바뀌었는지 확인하세요."
+            grep -rn "hardware.type.automotive" fermata/src
+            exit 1
+          fi
+          echo "automotive 선언 제거 완료"
+
       - name: Build AAB
         env:
           NO_GS: true
@@ -107,6 +122,12 @@ jobs:
           mkdir -p dist
           find fermata/build/outputs/bundle/autoRelease -name '*.aab' -exec cp {} dist/ \;
           ls -l dist
+          # 최종 합쳐진 매니페스트에도 automotive 선언이 없는지 한 번 더 확인
+          if find fermata/build/intermediates -path '*autoRelease*' -name AndroidManifest.xml \
+               -exec grep -l "hardware.type.automotive" {} + | grep -q .; then
+            echo "::error::최종 매니페스트에 automotive 선언이 남아 있습니다."
+            exit 1
+          fi
 
       - name: Remove keystore
         if: always()
